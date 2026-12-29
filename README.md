@@ -75,9 +75,9 @@ separation (rather than finite-sample noise). It predicts the regime:
 
 | σ            | regime            | behaviour                                    |
 |--------------|-------------------|----------------------------------------------|
-| ≲ 0.20       | unrecoverable     | no method succeeds                           |
-| ≈ 0.25–0.45  | **advantage band**| the quantum E-step separates from classical VB |
-| ≳ 0.45       | signal-dominated  | all methods succeed (small quantum margin)   |
+| ≲ 0.24       | unrecoverable     | no method succeeds                           |
+| ≈ 0.24–0.43  | **advantage band**| the quantum E-step separates from classical VB |
+| ≳ 0.43       | signal-dominated  | all methods succeed (small quantum margin)   |
 
 - `signal_fraction(...)` — **exact** σ for a synthetic configuration.
 - `signal_fraction_estimate(X, labels)` — σ **estimated from real data** and a
