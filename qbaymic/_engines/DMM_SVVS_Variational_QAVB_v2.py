@@ -31,7 +31,7 @@ _here = os.path.dirname(os.path.abspath(__file__))
 if _here not in sys.path:
     sys.path.insert(0, _here)
 
-from DMM_SVVS_Variational_v2 import DMM_SVVS_Variational_v2, NumericalStability  # noqa: E402
+from _dmm_core import DMM_SVVS_Variational_v2, NumericalStability  # noqa: E402
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -40,7 +40,7 @@ from DMM_SVVS_Variational_v2 import DMM_SVVS_Variational_v2, NumericalStability 
 
 def _cyclic_hamiltonian(K: int) -> np.ndarray:
     """
-    K×K cyclic-shift driver Hamiltonian (transverse field on a K-level qudit).
+    K×K cyclic-shift driver Hamiltonian (the original QAVB ring driver).
 
     H_qu[k, k+1 mod K] = H_qu[k+1 mod K, k] = 1.
 
@@ -55,6 +55,30 @@ def _cyclic_hamiltonian(K: int) -> np.ndarray:
     H[idx, nxt] = 1.0
     H[nxt, idx] = 1.0
     return H
+
+
+def _transverse_field_hamiltonian_Klevel(K: int) -> np.ndarray:
+    """K×K transverse-field driver on the active labels.
+
+    The multi-qubit transverse field is -Σ_a X_a on n_q = ceil(log2 K) qubits;
+    its off-diagonal coupling connects every pair of computational-basis states
+    differing in exactly one bit (a hypercube graph). We build that coupling on
+    the 2^{n_q}-dim register and return the K×K block on the active labels
+    0..K-1, matching the sign convention of _cyclic_hamiltonian (H[a,b] = +1 for
+    coupled pairs, 0 diagonal; it enters the energy as  -β·s·H_qu).
+
+    At K = 4 (a power of two) the hypercube on 2 qubits is the same 4-node graph
+    as the cyclic ring, so this is identical to _cyclic_hamiltonian there. For
+    other K the two graphs differ (see Appendix F).
+    """
+    n_q = max(1, int(np.ceil(np.log2(max(K, 1)))))
+    dim = 1 << n_q
+    H_full = np.zeros((dim, dim))
+    for a in range(dim):
+        for q in range(n_q):
+            b = a ^ (1 << q)          # flip one bit -> one X_a term
+            H_full[a, b] = 1.0
+    return H_full[:K, :K].copy()
 
 
 def _annealing_schedule(t: int, beta0: float, s0: float,
@@ -239,30 +263,6 @@ class _AnnealedDMMMixin:
 # 1. Deterministic Annealing VB (DAVB) — no quantum term, classical baseline
 # ════════════════════════════════════════════════════════════════════════════
 
-class DMM_SVVS_DAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
-    """
-    DAVB: temperature-scaled E-step. Equivalent to PNAS DAVB baseline.
-
-        log r_{ik} ∝ β_t · (E[ln π_k] + E[ll_{ik}])
-
-    β_t anneals from β_0 (≪ 1, near-uniform) up to 1.0 (standard CAVI).
-    """
-
-    def __init__(self, beta0=0.01, s0=0.0, tau1=1, tau2=150, **kwargs):
-        super().__init__(**kwargs)
-        self.beta0 = float(beta0)
-        self.s0    = 0.0     # DAVB: classical only
-        self.tau1  = int(tau1)
-        self.tau2  = int(tau2)
-
-    def _print_fit_header(self):
-        print(f"\nStarting DAVB — DMM-SVVS")
-        print(f"  β0={self.beta0}, τ2={self.tau2}, prune_start={self.prune_start}")
-
-    def _compute_r_annealed(self, X, beta_t, s_t):
-        raise NotImplementedError("DAVB does not use a quantum E-step")
-
-
 # ════════════════════════════════════════════════════════════════════════════
 # 2. Classical QAVB  (scipy.linalg.expm)
 # ════════════════════════════════════════════════════════════════════════════
@@ -309,6 +309,7 @@ class DMM_SVVS_ClassicalQAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
         tau1=100,
         tau2=200,
         use_trigamma_correction=False,
+        mixer="cyclic_shift",
     ):
         # Pruning must not fire during the quantum phase.
         effective_prune_start = max(int(prune_start), int(tau1) + int(prune_every))
@@ -330,12 +331,20 @@ class DMM_SVVS_ClassicalQAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
         self.tau1  = int(tau1)
         self.tau2  = int(tau2)
         self.use_trigamma_correction = bool(use_trigamma_correction)
+        self.mixer = str(mixer)
         self.H_qu = None
 
     # ── Driver Hamiltonian ─────────────────────────────────────────────────
 
     def _rebuild_H_qu(self):
-        self.H_qu = _cyclic_hamiltonian(self.K)
+        # The exact K-level driver. "cyclic_shift" is the original QAVB ring
+        # driver; "transverse_field" projects the multi-qubit field -Σ_a X_a
+        # onto the K active labels (identical to the ring at K=4, a power of
+        # two, and a genuinely different coupling graph for other K).
+        if getattr(self, "mixer", "cyclic_shift") == "transverse_field":
+            self.H_qu = _transverse_field_hamiltonian_Klevel(self.K)
+        else:
+            self.H_qu = _cyclic_hamiltonian(self.K)
 
     def _initialize_parameters(self, X, random_state):
         super()._initialize_parameters(X, random_state)
@@ -1379,36 +1388,7 @@ if __name__ == "__main__":
 
     results = {}
 
-    # 1. Standard VI
-    print("--- Standard VI (v2) ---")
-    m = DMM_SVVS_Variational_v2(
-        K_max=10, nu='auto', max_iter=300, verbose=1, random_state=42,
-        selection_prior=0.3, prune_threshold=0.2,
-    )
-    m.fit(X)
-    pred = m.predict(X)
-    results["Standard VI"] = (
-        adjusted_rand_score(true_labels, pred),
-        normalized_mutual_info_score(true_labels, pred),
-        m.K,
-    )
-
-    # 2. DAVB
-    print("\n--- DAVB ---")
-    m = DMM_SVVS_DAVB(
-        K_max=10, nu='auto', max_iter=400,
-        beta0=0.01, tau2=150,
-        verbose=1, random_state=42,
-    )
-    m.fit(X)
-    pred = m.predict(X)
-    results["DAVB"] = (
-        adjusted_rand_score(true_labels, pred),
-        normalized_mutual_info_score(true_labels, pred),
-        m.K,
-    )
-
-    # 3. Classical QAVB (revised — no FIX A or FIX B)
+    # 1. Classical QAVB (revised — no FIX A or FIX B)
     print("\n--- Classical QAVB (revised) ---")
     m = DMM_SVVS_ClassicalQAVB(
         K_max=10, nu='auto', max_iter=500,

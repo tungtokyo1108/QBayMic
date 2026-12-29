@@ -2,8 +2,9 @@
 QBayMic — Quantum Bayesian clustering of microbiome count data.
 ===============================================================
 A Dirichlet–multinomial mixture with stochastic variable selection whose E-step
-can be run with a classical or a quantum engine, and a barrier diagnostic (σ)
-that predicts when the quantum E-step provides an advantage.
+is run with one of three quantum engines (exact diagonalisation, VarQITE, VQT),
+and a barrier diagnostic (σ) that predicts when the quantum E-step provides an
+advantage.
 
 Quickstart
 ----------
@@ -20,12 +21,14 @@ Public API
 - ``signal_fraction``         exact σ for synthetic instances
 - ``signal_fraction_estimate``  σ estimated from real data + a partition
 - ``regime``                  name the recoverability regime for a σ value
-- ``METHODS``                 the six available E-step methods
+- ``tune``                     random-search hyperparameters against known labels
+- ``METHODS``                 the three quantum E-step methods ("ed","varqite","vqt")
 """
 from .models import QBayMic, METHODS
 from .data import make_counts
 from .barrier import signal_fraction, signal_fraction_estimate, regime
+from .tune import tune
 
 __all__ = ["QBayMic", "METHODS", "make_counts",
-           "signal_fraction", "signal_fraction_estimate", "regime"]
+           "signal_fraction", "signal_fraction_estimate", "regime", "tune"]
 __version__ = "1.0.0"

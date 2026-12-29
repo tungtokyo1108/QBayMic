@@ -28,8 +28,6 @@ from time import time
 import warnings
 warnings.filterwarnings('ignore')
 
-from DMM_SVVS_Variational_v2 import DMM_SVVS_Variational_v2
-
 # =============================================================================
 # DATA GENERATION FUNCTIONS
 # =============================================================================

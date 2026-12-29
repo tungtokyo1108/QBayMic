@@ -3,15 +3,27 @@
 """
 DMM-SVVS with Quantum Annealing Variational Bayes — VERSION 4
 ====================================================================
-**Variational Quantum Thermalizer (VQT)** as a NISQ-friendly
+Adds the **Variational Quantum Thermalizer (VQT)** as a NISQ-friendly
 competitor to VarQITE for the per-sample Gibbs E-step.
+
+Why a new file
+--------------
+v2 is the proven workhorse, hosting the classical-expm reference, the
+PennyLane purification scaffold, and VarQITE (McLachlan imaginary-time
+dynamics). v4 extends — *not replaces* — that file with a structurally
+different Lane-A method: direct free-energy minimisation in the spirit
+of Verdon, Marks, Nanda, Leichenauer, Hidary (arXiv:1910.02071, 2019).
+
+The two methods share the QAVB outer loop, the schedule, the Pauli
+decomposition of the diagonal energy, the trigamma E-LL helper and the
+warm-start pattern — all of which are imported verbatim from v2.
 
 Mechanism contrast (VarQITE vs. VQT)
 ------------------------------------
 Both methods target the same Gibbs state ρ_β = exp(-βH)/Z. They differ
 in *how* they find it:
 
-  VarQITE                                  VQT 
+  VarQITE (v2)                             VQT (this file)
   -------------                            -----------------
   • McLachlan imaginary-time dynamics      • Free-energy minimisation
   • Purified pure state on (sys, anc)      • Mixed state on sys ALONE
@@ -28,6 +40,25 @@ provided *classically* by the latent mixture p_φ(x). The mixed state
 is automatically PSD with unit trace; its spectrum is {p_φ(x)} so the
 entropy S[ρ] = -Σ_x p_φ(x) ln p_φ(x) is exactly tractable for K ≤ a
 few hundred. No quantum entropy estimation is needed.
+
+Following the guide (Verdon et al. — arXiv:1910.02071, §III + Appx.),
+we use the **categorical** parameterisation p_φ(x) = softmax(φ)_x.
+At K ≤ 32 this is unambiguously the right choice: K_pad parameters,
+fully expressive, no inner partition function. The factorised-Bernoulli
+and energy-based-model alternatives are noted in the comments but not
+implemented here because they buy nothing at this scale.
+
+Padding (K not a power of two)
+------------------------------
+We re-use the same convention as VarQITE: pad the per-sample energy
+vector to length K_pad = 2^n_sys with `PHANTOM_PENALTY` so phantom
+basis states are diagonally suppressed. At s_t = 1 the diagonal piece
+of H is multiplied by 0 — the same boundary case noted in v2 — and the
+mixer −ΣX_q can couple to phantom levels. We handle this at readout
+by dropping phantom diag entries and renormalising on the K-block, the
+same approach already adopted throughout v2. For paper-grade
+experiments at K ∈ {2, 4, 8, 16} (all powers of two), K_pad = K and the
+padding question is moot.
 
 References
 ----------
@@ -54,7 +85,7 @@ _here = os.path.dirname(os.path.abspath(__file__))
 if _here not in sys.path:
     sys.path.insert(0, _here)
 
-from DMM_SVVS_Variational_v2 import DMM_SVVS_Variational_v2, NumericalStability  # noqa: E402
+from _dmm_core import DMM_SVVS_Variational_v2, NumericalStability  # noqa: E402
 
 # Re-export v2 building blocks so callers can `from v4 import *`.
 from DMM_SVVS_Variational_QAVB_v2 import (  # noqa: E402
@@ -63,7 +94,6 @@ from DMM_SVVS_Variational_QAVB_v2 import (  # noqa: E402
     _cyclic_hamiltonian,
     _safe_density_matrix_from_M,
     _diagonal_to_pauli_z_strings,
-    DMM_SVVS_DAVB,
     DMM_SVVS_ClassicalQAVB,
     DMM_SVVS_PennyLaneQAVB_v2,
     DMM_SVVS_VarQITE_QAVB,
@@ -137,14 +167,28 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
     warm_start : bool                                               (default True)
         Carry (θ, φ) across QAVB iterations per sample.
 
+    Notes on initialisation
+    -----------------------
+    Unlike VarQITE (where the brick-wall ansatz makes θ = 0 a symmetry
+    saddle), VQT can start at θ = 0 because the mixer's off-diagonal X
+    terms couple the basis states regardless of θ — the gradient at the
+    identity circuit is generically non-zero. So we drop the
+    init_perturbation hyperparameter that VarQITE needed.
+
     Cost per inner step
     -------------------
     Energy: K_pad circuit evaluations (one per basis state).
     θ-gradient: 2·n_params · K_pad circuit evaluations.
     φ-gradient: free (uses the energies already computed).
+    Compare to VarQITE: ~p² Hadamard-test evaluations for the QFI metric
+    + p parameter-shift evaluations for C. For K=4 (n_params=12 for VQT,
+    24 for VarQITE), VQT is ≈ 3× faster per inner step; the gap widens at
+    larger K.
     """
 
-    PHANTOM_PENALTY = 1e3   
+    PHANTOM_PENALTY = 1e3   # match VarQITE: large enough to suppress
+                            # phantom levels at β_t·s_t > 1, small enough
+                            # that Pauli coefficients stay sane.
 
     def __init__(
         self,
@@ -246,19 +290,33 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
     def _adaptive_depth_floor(self) -> int:
         """Minimum ansatz depth that can represent the mixer-dominated Gibbs
         state at high s_t on n_sys system qubits.
+
+        The VQT mixed state ρ = Σ_x p_x U|x⟩⟨x|U† must span an entangled
+        superposition across all n_sys qubits (the transverse-field driver's
+        eigenstates). The brick-wall ansatz delivers one entangling layer per
+        depth-unit, so it needs ≥ n_sys+1 layers. Empirically (probe at K=8,
+        β=30, s_t∈[0.4,0.9]): depth=2 at n_sys=3 plateaus at trace dist ~0.29
+        (a hard wall — more steps / larger lr do NOT help); depth=n_sys+1
+        reaches ~0.004 with steps≥100.
         """
         return self.n_sys + 1
 
     def _adaptive_steps_floor(self) -> int:
         """Minimum Adam steps for the high-β free-energy descent to converge
-        at depth ≥ n_sys+1.
-        """
+        at depth ≥ n_sys+1 (n=40 reaches only ~0.06; n=100 reaches ~0.004).
+        Scales gently with n_sys."""
         return 100 + 20 * max(0, self.n_sys - 2)
 
     def _apply_adaptive_expressivity(self):
         """Raise ansatz_depth / n_vqt_steps to the K-adaptive floors unless
         the user opted out (adaptive_expressivity=False). The user's requested
         values act as lower bounds, so explicitly asking for more is honoured.
+
+        This is the fix for the end-to-end ARI gap vs QuBy-expm: the QAVB
+        schedule spends its entire Phase I at high s_t (β=β0, s_t≫0), exactly
+        the regime where an under-expressive ansatz produces a near-uniform
+        readout and the M-step loses all cluster differentiation. Verified to
+        cut the worst-case trace distance ~70× (0.34 → 0.005).
         """
         if not getattr(self, "adaptive_expressivity", False):
             return
@@ -319,7 +377,7 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
     #
     # Brick-wall hardware-efficient ansatz: (RY, RZ) per qubit per layer,
     # followed by a CNOT entangling layer. For n_sys ≥ 3 the entangling
-    # layer closes into a ring.
+    # layer closes into a ring. n_sys = 1 has no entangler at all.
     # ----------------------------------------------------------------------
 
     def _ansatz(self, theta):
@@ -342,7 +400,8 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
         """X-gates that prepare the computational-basis state |basis_index⟩.
 
         Wire convention follows PennyLane's `qml.matrix` / `qml.probs`:
-        wire 0 is the MOST significant bit. 
+        wire 0 is the MOST significant bit. This matches the convention
+        used by `_diagonal_to_pauli_z_strings` in v2.
         """
         qml = self._qml
         for q in range(self.n_sys):
@@ -401,7 +460,8 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
 
     def _make_energy_qnode(self, hamiltonian):
         """Build (and cache once per call site) the per-basis-state energy
-        QNode. 
+        QNode. PennyLane re-compiles the QNode on construction, so we build
+        it once per `_vqt_responsibility` invocation rather than per step.
         """
         qml = self._qml
 
@@ -427,6 +487,10 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
 
     def _energy_per_basis_state(self, energy_qnode, theta, basis_indices=None):
         """E_x(θ) = ⟨x|U†HU|x⟩ for x ∈ basis_indices.
+
+        Returns an array of length K_pad. Indices not in `basis_indices` are
+        left as 0.0 — caller is responsible for using a consistent index set
+        in the Monte Carlo case.
         """
         if basis_indices is None:
             basis_indices = range(self.K_pad)
@@ -452,6 +516,9 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
     def _free_energy(self, theta, phi, energy_qnode, beta_t,
                      basis_indices=None):
         """F(θ, φ) = ⟨H⟩ − T·S(p_φ).
+
+        Returns (F, energies, p) so callers can re-use `energies` for the
+        closed-form φ-gradient without recomputing them.
         """
         T_t = 1.0 / beta_t
         p   = self._softmax_p(phi)
@@ -465,6 +532,8 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
 
     def _grad_theta(self, theta, phi, energy_qnode, basis_indices=None):
         """dF/dθ_j = Σ_x p(x) · 0.5·(E_x(θ_j+π/2) − E_x(θ_j−π/2))
+
+        Parameter-shift over θ. Cost: 2·p·|basis_indices| circuit evaluations.
         """
         p = self._softmax_p(phi)
         grad = np.zeros_like(theta)
@@ -490,7 +559,13 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
                     = p(x)·[E_x + T·ln p(x) − F_avg],
 
         where F_avg = Σ_y p(y)·[E_y + T·ln p(y)]. The +T constant inside the
-        bracket cancels against Σ_y p(y)·T = T in the centring term. 
+        bracket cancels against Σ_y p(y)·T = T in the centring term. (The
+        VQT guide's appendix prints the +T but it is a typo — it would
+        introduce a spurious uniform offset that the softmax invariance to
+        constants already absorbs, but the correct expression is cleaner.)
+
+        Pure classical computation — uses the energies already evaluated for
+        the θ-gradient pass.
         """
         T_t  = 1.0 / beta_t
         p    = self._softmax_p(phi)
@@ -503,6 +578,8 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
 
     def _readout_responsibility(self, theta, phi, probs_qnode=None):
         """diag(ρ)_k = Σ_x p_φ(x) · |⟨k|U(θ)|x⟩|²
+
+        Returns a length-K_pad vector (caller restricts to the K-block).
         """
         if probs_qnode is None:
             probs_qnode = self._make_probs_qnode()
@@ -518,6 +595,14 @@ class DMM_SVVS_VQT_QAVB(_AnnealedDMMMixin, DMM_SVVS_Variational_v2):
 
     def _vqt_responsibility(self, d_i, beta_t, s_t, sample_id=None):
         """Run free-energy minimisation for one sample.
+
+        Returns
+        -------
+        r : (K,) responsibility vector on the physical K-block.
+        stats : dict with keys
+            steps_executed       : int — number of inner Adam steps actually run
+            early_stopped        : bool
+            final_free_energy    : float
         """
         EPS = NumericalStability.EPS
 
@@ -758,6 +843,13 @@ def verify_vqt_gibbs(
                  it from above without crossing.
       • Level-1: trace distance ½‖ρ_VQT − ρ_exact‖₁ on the physical K-block,
                  plus diagonal overlap.
+
+    Returns
+    -------
+    dict with:
+        trace_distance, overlap, r_vqt, r_exact, rho_vqt, rho_exact,
+        F_vqt_final, F_exact,
+        (if return_trajectory) F_history, td_history, r_history
     """
     rng = np.random.default_rng(random_state)
     d_raw = rng.standard_normal(K) * 2.0
@@ -957,6 +1049,11 @@ def compare_varqite_vs_vqt_trajectory(
 ):
     """Side-by-side convergence trajectory for the two methods on the SAME
     random per-sample energy vector and the SAME schedule point.
+
+    Returns a dict with `td_varqite`, `td_vqt` (trace-distance histories) and
+    the final reduced density matrices for both methods. This is the figure
+    described in §9.2 of the mentor's guide — *the* central visualisation of
+    the paper's mechanism-comparison story.
     """
     # ── VQT trajectory (uses verify_vqt_gibbs's trajectory return) ────────
     res_vqt = verify_vqt_gibbs(

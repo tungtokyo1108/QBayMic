@@ -1,23 +1,22 @@
 """
-QBayMic — a unified, scikit-learn-style interface to the six clustering methods.
+QBayMic — a unified, scikit-learn-style interface to the quantum E-step engines.
 ================================================================================
 QBayMic (Quantum Bayesian Microbiome clustering) fits a Dirichlet–multinomial
-mixture with stochastic variable selection (DMM-SVVS) using one of six E-step
-engines that share the *same* variational objective and differ only in how the
-E-step responsibilities are computed:
+mixture with stochastic variable selection (DMM-SVVS) using one of three
+quantum E-step engines that share the *same* variational objective and differ
+only in how the E-step responsibilities are computed:
 
     method          E-step                                       type
-    --------------  -------------------------------------------  -----------
-    "greedy_vb"     coordinate-ascent variational Bayes          classical
-    "pt"            parallel-tempering VB (multi-temperature)    classical
-    "davb"          deterministic annealing VB (s=0 control)     classical control
+    --------------  -------------------------------------------  -----------------
     "ed"            exact quantum Gibbs E-step (diagonalisation) quantum (exact)
     "varqite"       variational imaginary-time evolution         quantum (circuit)
     "vqt"           variational quantum thermalizer              quantum (circuit)
 
-All six expose the same ``fit(X)`` / ``predict(X)`` interface and return hard
-cluster labels; the number of clusters ``K`` is inferred by pruning from an
-over-specified ``K_max``.
+"ed" is the exact reference; "varqite" and "vqt" prepare the Gibbs state with a
+variational circuit and are the deployable (NISQ) path. All three expose the
+same ``fit(X)`` / ``predict(X)`` interface and return hard cluster labels; the
+number of clusters ``K`` is inferred by pruning from an over-specified
+``K_max``.
 
 Basic use
 ---------
@@ -45,19 +44,16 @@ from . import _engines  # noqa: F401
 
 import numpy as np
 
-# ── the six E-step engines (validated implementations, imported by the shim) ──
-from DMM_SVVS_Variational_v2 import DMM_SVVS_Variational_v2
-from DMM_SVVS_ParallelTempering_VB import (
-    DMM_SVVS_ParallelTempering_VB, tune_ladder)
+# ── the three quantum E-step engines (validated, imported by the shim) ──
 from DMM_SVVS_Variational_QAVB_v2 import DMM_SVVS_PennyLaneQAVB_v2
 from DMM_SVVS_Variational_QAVB_v3_1fast import DMM_SVVS_VarQITE_QAVB_JAX
 from DMM_SVVS_Variational_QAVB_v4_2fast import DMM_SVVS_VQT_QAVB_JAX_Fast
 
 
-METHODS = ("greedy_vb", "pt", "davb", "ed", "varqite", "vqt")
+METHODS = ("ed", "varqite", "vqt")
 
-_QUANTUM = ("ed", "varqite", "vqt")
-_CIRCUIT = ("varqite", "vqt")
+_QUANTUM = METHODS            # every method here is a quantum E-step
+_CIRCUIT = ("varqite", "vqt")  # the two that prepare a variational circuit
 
 # Shared DMM-SVVS prior / schedule defaults (the paper's reference configuration).
 _SHARED_DEFAULTS = dict(
@@ -81,8 +77,9 @@ class QBayMic:
 
     Parameters
     ----------
-    method : {"greedy_vb", "pt", "davb", "ed", "varqite", "vqt"}
-        Which E-step engine to use. See the module docstring for the mapping.
+    method : {"ed", "varqite", "vqt"}, default="ed"
+        Which quantum E-step engine to use. See the module docstring for the
+        mapping.
     K_max : int, default=4
         Maximum number of clusters; the effective ``K`` is inferred by pruning.
         Over-specify by one or two over the expected number of clusters.
@@ -91,9 +88,11 @@ class QBayMic:
     nu, selection_prior, prune_threshold, prune_start, prune_every, max_iter
         DMM-SVVS prior and optimisation controls (shared by all methods).
     beta0, s0, tau1, tau2, mixer
-        Annealing-schedule parameters; used by "ed", "varqite", "vqt", "davb".
-        ``s0=0`` (as in "davb") removes the quantum mixer — the annealing-only
-        control. ``mixer`` is "transverse_field" (default) or "cyclic_shift".
+        Annealing-schedule parameters (used by all three methods). ``mixer`` is
+        "transverse_field" (default) or "cyclic_shift" and is honoured by all
+        three engines: for "ed" it chooses the exact K-level driver, for the
+        circuit methods ("varqite", "vqt") it chooses the ansatz mixing
+        Hamiltonian. The two mixers coincide at ``K_max=4``.
     ansatz_depth, n_steps, learning_rate
         Circuit ansatz depth and optimisation budget; used by "varqite", "vqt".
     verbose : int, default=0
@@ -172,32 +171,13 @@ class QBayMic:
         sched = dict(beta0=self.beta0, s0=self.s0, tau1=self.tau1,
                      tau2=self.tau2, use_trigamma_correction=False)
 
-        if m == "greedy_vb":
-            return DMM_SVVS_Variational_v2(**common, **self._shared(),
-                                           **self.engine_kwargs)
-
-        if m == "pt":
-            # tune the temperature ladder once on this X (paper protocol)
-            ladder, _ = tune_ladder(
-                X, compute_budget=self.max_iter, shared=self._shared(),
-                n_replicas=self.engine_kwargs.pop("n_replicas", 8),
-                swap_every=5, tune_seeds=(0, 1, 2), verbose=False)
-            return DMM_SVVS_ParallelTempering_VB(
-                compute_budget=self.max_iter, ladder=ladder, swap_every=5,
-                random_state=self.random_state, verbose=self.verbose,
-                **self._shared(), **self.engine_kwargs)
-
-        # The exact-diagonalisation engine (ED, and DAVB via s0=0) uses a fixed
-        # transverse-field mixer and does not take a `mixer` kwarg; only the
-        # circuit methods (VarQITE, VQT) expose the mixer as a design variable.
-        if m == "davb":  # annealing-only control: exact engine with s0=0
-            return DMM_SVVS_PennyLaneQAVB_v2(
-                **common, **{**sched, "s0": 0.0},
-                **self._shared(), **self.engine_kwargs)
-
+        # All three engines take `mixer` ("transverse_field" or "cyclic_shift").
+        # For ED it selects the exact K-level driver (cyclic ring vs the
+        # transverse field projected onto the active labels); for the circuit
+        # methods it selects the mixing Hamiltonian of the ansatz.
         if m == "ed":    # exact quantum Gibbs E-step
             return DMM_SVVS_PennyLaneQAVB_v2(
-                **common, **sched,
+                **common, **sched, mixer=self.mixer,
                 **self._shared(), **self.engine_kwargs)
 
         if m == "varqite":

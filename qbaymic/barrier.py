@@ -126,9 +126,9 @@ def signal_fraction_estimate(X, labels, seed=0):
 
     For K > 2 groups the reported σ is the *minimum* over all pairwise σ values —
     the hardest pair gates difficulty. Use a preliminary partition (e.g. k-means
-    on relative abundances, or one greedy-VB pass) when true labels are unknown;
-    σ measures the separability of the *fitted* groups, so it need only be
-    approximately correct.
+    on relative abundances) when true labels are unknown; σ measures the
+    separability of the *fitted* groups, so it need only be approximately
+    correct.
 
     Parameters
     ----------
